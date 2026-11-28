@@ -1,0 +1,549 @@
+#!/usr/bin/env python3
+"""
+fieldcraft-remote: Resilient thin-screen VNC launcher, auto-reconnect supervisor,
+and zero-background-residency lifecycle client for running FieldCraft inside
+the Kasa Docker compute node from Toshi.
+
+Design principles (parity with latest solidcraft-remote + on-demand shutdown):
+- Enforces single-instance via /tmp/fieldcraft-remote.lock (`fcntl.flock`).
+- Resolves Kasa host deterministically via LAN probe (`kasa-lan`) or Tailscale (`kasa-ts`)
+  so flaky WAN NAT never blocks or drops connections.
+- Starts the `fieldcraft-kasa` Docker container ON DEMAND via `fieldcraft-kasa-ctl start`.
+- Checks SSH tunnel readiness passively via `/proc/net/tcp` (zero empty TCP connects
+  to Xvnc, preventing false connection blacklisting).
+- Manages the SSH tunnel + TigerVNC viewer together inside a supervisor loop so Wi-Fi
+  drops or Tailscale/LAN shifts seamlessly re-establish the tunnel and reconnect to the
+  active FieldCraft session on Kasa without losing work.
+- IMMEDIATELY shuts down BOTH FieldCraft AND the Kasa Docker container when closed —
+  whether the user closes the TigerVNC window, clicks FieldCraft's own X / File->Quit
+  button, or sends SIGTERM/SIGINT — leaving ZERO background load on Kasa.
+"""
+from __future__ import annotations
+
+import fcntl
+import json
+import os
+import shlex
+import signal
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+from typing import Any, Optional
+
+LOCK_PATH = Path("/tmp/fieldcraft-remote.lock")
+LOG_PATH = Path("/tmp/fieldcraft-remote.log")
+KASA_PROBE_BIN = "/home/toshi/.local/bin/kasa-probe"
+KASA_CTL_BIN = "/home/kasa/apps/fieldcraft-kasa/bin/fieldcraft-kasa-ctl"
+KASA_VNC_PORT = 5902
+
+CLEAN_EXIT_REASONS = {"app_exited", "client_closed", "idle_timeout", "container_stop", "signal_stop"}
+
+SSH_CMD_OPTS = [
+    "-o", "BatchMode=yes",
+    "-o", "ConnectTimeout=5",
+    "-o", "ServerAliveInterval=5",
+    "-o", "ServerAliveCountMax=3",
+    "-o", "LogLevel=ERROR",
+]
+
+SSH_TUNNEL_OPTS = [
+    "-o", "BatchMode=yes",
+    "-o", "ConnectTimeout=5",
+    "-o", "ServerAliveInterval=5",
+    "-o", "ServerAliveCountMax=3",
+    "-o", "TCPKeepAlive=yes",
+    "-o", "ExitOnForwardFailure=yes",
+    "-o", "Ciphers=aes128-gcm@openssh.com,chacha20-poly1305@openssh.com",
+    "-o", "Compression=no",
+    "-o", "IPQoS=lowdelay",
+    "-o", "LogLevel=ERROR",
+]
+
+
+def _log(msg: str) -> None:
+    ts = time.strftime("%H:%M:%S")
+    line = f"[fieldcraft-remote {ts}] {msg}\n"
+    try:
+        with open(LOG_PATH, "a", encoding="utf-8") as fh:
+            fh.write(line)
+    except OSError:
+        pass
+
+
+def resolve_kasa_host() -> str:
+    """Use explicit env override if set; otherwise prefer fast LAN probe, else Tailscale `kasa-ts`."""
+    override = os.environ.get("FIELDCRAFT_KASA_SSH_HOST", "").strip()
+    if override:
+        return override
+    if os.path.exists(KASA_PROBE_BIN):
+        try:
+            res = subprocess.run(
+                [KASA_PROBE_BIN, "lan"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=1.5,
+            )
+            if res.returncode == 0:
+                return "kasa-lan"
+        except Exception:
+            pass
+    return "kasa-ts"
+
+
+def is_local_port_listening(local_port: int, proc_net_tcp: Path = Path("/proc/net/tcp")) -> bool:
+    """Passively check if `127.0.0.1:<local_port>` is in TCP_LISTEN (0A) without connecting."""
+    target = f"0100007F:{local_port:04X}"
+    try:
+        lines = proc_net_tcp.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return False
+    for line in lines[1:]:
+        parts = line.split()
+        if len(parts) >= 4 and parts[1].upper() == target and parts[3].upper() == "0A":
+            return True
+    return False
+
+
+def classify_vnc_exit(
+    vnc_rc: Optional[int],
+    tunnel_alive: bool,
+    remote_exit_info: Optional[dict[str, Any]] = None,
+) -> str:
+    """Distinguish intentional close (`clean_exit`) from network drop (`reconnect`).
+
+    Clean exit occurs when:
+    1. User closed the TigerVNC viewer window directly (`vnc_rc == 0` while tunnel is alive).
+    2. User closed FieldCraft from inside the app (`X` / `File -> Quit`), causing the Kasa
+       container to record `app_exited` and terminate cleanly before disconnecting Xvnc.
+    """
+    if isinstance(remote_exit_info, dict):
+        exit_info = remote_exit_info.get("exit_info")
+        if isinstance(exit_info, dict):
+            reason = str(exit_info.get("reason", ""))
+            if reason in CLEAN_EXIT_REASONS:
+                return "clean_exit"
+    if vnc_rc == 0 and tunnel_alive:
+        return "clean_exit"
+    return "reconnect"
+
+
+def build_ssh_tunnel_cmd(local_port: int, kasa_host: str) -> list[str]:
+    return [
+        "ssh",
+        "-N",
+        "-T",
+        *SSH_TUNNEL_OPTS,
+        "-L",
+        f"127.0.0.1:{local_port}:127.0.0.1:{KASA_VNC_PORT}",
+        kasa_host,
+    ]
+
+
+def build_vncviewer_cmd(local_port: int) -> list[str]:
+    return [
+        "vncviewer",
+        "-Shared=1",
+        "-RemoteResize=1",
+        "-Maximize=1",
+        "-AutoSelect=0",
+        "-PreferredEncoding=Tight",
+        "-FullColor=1",
+        "-CompressLevel=1",
+        "-QualityLevel=7",
+        "-SecurityTypes=None",
+        "-ReconnectOnError=0",
+        "-AlertOnFatalError=0",
+        f"127.0.0.1::{local_port}",
+    ]
+
+
+def _notify(title: str, body: str, timeout_ms: int = 3500) -> None:
+    try:
+        subprocess.run(
+            ["notify-send", "-a", "FieldCraft Remote", "-t", str(timeout_ms), title, body],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=2.0,
+        )
+    except Exception:
+        pass
+
+
+def _pick_free_port() -> int:
+    import socket
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+def _find_visible_remote_wids() -> list[str]:
+    wids: list[str] = []
+    seen: set[str] = set()
+    for cls in ("TigerVNC Viewer", "vncviewer"):
+        try:
+            res = subprocess.run(
+                ["xdotool", "search", "--onlyvisible", "--class", cls],
+                capture_output=True,
+                text=True,
+                timeout=1.5,
+            )
+            if res.returncode == 0:
+                for line in res.stdout.splitlines():
+                    w = line.strip()
+                    if not w.isdigit():
+                        continue
+                    nm = subprocess.run(
+                        ["xdotool", "getwindowname", w],
+                        capture_output=True,
+                        text=True,
+                        timeout=1.0,
+                    )
+                    if "fieldcraft" in nm.stdout.lower() and w not in seen:
+                        seen.add(w)
+                        wids.append(w)
+        except Exception:
+            pass
+        if wids:
+            break
+
+    if not wids:
+        try:
+            res = subprocess.run(
+                ["xdotool", "search", "--onlyvisible", "--name", "FieldCraft"],
+                capture_output=True,
+                text=True,
+                timeout=1.5,
+            )
+            if res.returncode == 0:
+                for line in res.stdout.splitlines():
+                    w = line.strip()
+                    if w.isdigit() and w not in seen:
+                        nm = subprocess.run(
+                            ["xdotool", "getwindowname", w],
+                            capture_output=True,
+                            text=True,
+                            timeout=1.0,
+                        )
+                        low = nm.stdout.lower()
+                        if "tigervnc" in low or "kasa" in low:
+                            seen.add(w)
+                            wids.append(w)
+        except Exception:
+            pass
+    return wids
+
+
+def _is_wid_viewable(wid: str) -> Optional[bool]:
+    try:
+        res = subprocess.run(
+            ["xwininfo", "-id", wid],
+            capture_output=True,
+            text=True,
+            timeout=1.5,
+        )
+        if res.returncode != 0:
+            return None
+        for line in res.stdout.splitlines():
+            if "Map State:" in line:
+                return "IsViewable" in line
+    except Exception:
+        pass
+    return None
+
+
+def _kasa_exec_json(
+    kasa_host: str,
+    remote_cmd: str,
+    timeout: float = 15.0,
+) -> tuple[bool, Optional[dict[str, Any]]]:
+    try:
+        res = subprocess.run(
+            ["ssh", *SSH_CMD_OPTS, kasa_host, remote_cmd],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+        data: Optional[dict[str, Any]] = None
+        if res.stdout.strip():
+            try:
+                data = json.loads(res.stdout.strip().splitlines()[-1])
+            except Exception:
+                data = None
+        if res.returncode != 0:
+            _log(f"kasa_exec failed ({kasa_host}): rc={res.returncode} err={res.stderr.strip()}")
+        return res.returncode == 0, data
+    except Exception as exc:
+        _log(f"kasa_exec exception ({kasa_host}): {exc}")
+        return False, None
+
+
+def _kasa_start(kasa_host: str, file_path: Optional[str]) -> bool:
+    arg = f" {shlex.quote(file_path)}" if file_path else ""
+    ok, _ = _kasa_exec_json(kasa_host, f"{KASA_CTL_BIN} start{arg}", timeout=40.0)
+    return ok
+
+
+def _kasa_wakeup(kasa_host: str) -> bool:
+    ok, _ = _kasa_exec_json(kasa_host, f"{KASA_CTL_BIN} wakeup", timeout=6.0)
+    return ok
+
+
+def _kasa_check_exit(kasa_host: str) -> Optional[dict[str, Any]]:
+    ok, data = _kasa_exec_json(kasa_host, f"{KASA_CTL_BIN} check-exit", timeout=5.0)
+    return data if ok else None
+
+
+def _kasa_stop(kasa_host: str, reason: str = "client_closed") -> bool:
+    _log(f"Stopping FieldCraft & Kasa container (host={kasa_host}, reason={reason})")
+    ok, data = _kasa_exec_json(
+        kasa_host,
+        f"{KASA_CTL_BIN} stop --reason {shlex.quote(reason)}",
+        timeout=20.0,
+    )
+    _log(f"Kasa stop result: ok={ok} data={data}")
+    return ok
+
+
+def _extract_target_file(argv: list[str]) -> Optional[str]:
+    for arg in argv:
+        if not arg.startswith("-"):
+            return os.path.abspath(arg)
+    return None
+
+
+def _terminate_proc(proc: Optional[subprocess.Popen[bytes]]) -> None:
+    if proc is None or proc.poll() is not None:
+        return
+    try:
+        proc.terminate()
+        proc.wait(timeout=2.0)
+    except Exception:
+        try:
+            proc.kill()
+            proc.wait(timeout=1.0)
+        except Exception:
+            pass
+
+
+def _activate_existing(target_file: Optional[str]) -> None:
+    kasa_host = resolve_kasa_host()
+    if target_file:
+        _kasa_start(kasa_host, target_file)
+    else:
+        _kasa_wakeup(kasa_host)
+    for wid in _find_visible_remote_wids():
+        subprocess.run(["xdotool", "windowactivate", wid], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.run(["xdotool", "windowraise", wid], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def main() -> int:
+    os.environ.setdefault("DISPLAY", ":0")
+    os.environ.setdefault("XAUTHORITY", os.path.expanduser("~/.Xauthority"))
+
+    target_file = _extract_target_file(sys.argv[1:])
+
+    # Single-instance lock: prevents stacked processes when clicking desktop icon repeatedly
+    lock_fh = open(LOCK_PATH, "w", encoding="utf-8")
+    try:
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        _log("Another fieldcraft-remote instance is already active; activating window.")
+        _activate_existing(target_file)
+        return 0
+
+    lock_fh.write(f"{os.getpid()}\n")
+    lock_fh.flush()
+
+    stop_event = threading.Event()
+    current_tunnel: Optional[subprocess.Popen[bytes]] = None
+    current_viewer: Optional[subprocess.Popen[bytes]] = None
+
+    def _on_signal(_signum: int, _frame) -> None:
+        stop_event.set()
+        _terminate_proc(current_viewer)
+        _terminate_proc(current_tunnel)
+
+    signal.signal(signal.SIGTERM, _on_signal)
+    signal.signal(signal.SIGINT, _on_signal)
+
+    backoff = 1.0
+    ever_connected = False
+    disconnect_notified = False
+    pending_file = target_file
+    last_host = resolve_kasa_host()
+
+    _log(f"Starting supervisor (pid={os.getpid()}, initial_host={last_host})")
+
+    try:
+        while not stop_event.is_set():
+            kasa_host = resolve_kasa_host()
+            last_host = kasa_host
+
+            # 1. Start Kasa Docker container & FieldCraft on demand
+            if not ever_connected and not disconnect_notified:
+                _notify("FieldCraft Remote", "Kasa üzerinde başlatılıyor...", timeout_ms=2500)
+            if not _kasa_start(kasa_host, pending_file):
+                if not disconnect_notified:
+                    _notify(
+                        "FieldCraft Remote — Kasa Bekleniyor",
+                        "Kasa'ya ulaşılamıyor; bağlantı gelene kadar yeniden deneniyor...",
+                    )
+                    disconnect_notified = True
+                stop_event.wait(backoff)
+                backoff = min(4.0, backoff * 2.0)
+                continue
+            pending_file = None
+
+            # 2. Start fresh SSH loopback tunnel to Kasa 127.0.0.1:5902
+            local_port = _pick_free_port()
+            tunnel_cmd = build_ssh_tunnel_cmd(local_port, kasa_host)
+            log_fh = open(LOG_PATH, "ab")
+            current_tunnel = subprocess.Popen(
+                tunnel_cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=log_fh,
+                stderr=log_fh,
+            )
+
+            tunnel_ready = False
+            deadline = time.monotonic() + 7.0
+            while time.monotonic() < deadline and not stop_event.is_set():
+                if current_tunnel.poll() is not None:
+                    break
+                if is_local_port_listening(local_port):
+                    tunnel_ready = True
+                    break
+                time.sleep(0.1)
+
+            if not tunnel_ready:
+                _log(f"SSH tunnel did not become ready on port {local_port} (host={kasa_host})")
+                _terminate_proc(current_tunnel)
+                current_tunnel = None
+                log_fh.close()
+                if not disconnect_notified:
+                    _notify(
+                        "FieldCraft Remote — Bağlantı Kurulamadı",
+                        "SSH tüneli bekleniyor, yeniden deneniyor...",
+                    )
+                    disconnect_notified = True
+                stop_event.wait(backoff)
+                backoff = min(4.0, backoff * 2.0)
+                continue
+
+            # 3. Force FieldCraft window visible & repainted before/as viewer attaches
+            _kasa_wakeup(kasa_host)
+
+            if ever_connected and disconnect_notified:
+                _notify("FieldCraft Remote — Yeniden Bağlandı", "Kasa FieldCraft oturumu geri yüklendi.")
+            ever_connected = True
+            disconnect_notified = False
+            backoff = 1.0
+
+            # 4. Launch TigerVNC viewer & supervise restore/wakeup events
+            viewer_cmd = build_vncviewer_cmd(local_port)
+            _log(f"Launching viewer on 127.0.0.1::{local_port} via {kasa_host}")
+            vnc_start_ts = time.monotonic()
+            log_pos_before = LOG_PATH.stat().st_size if LOG_PATH.exists() else 0
+            current_viewer = subprocess.Popen(
+                viewer_cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=log_fh,
+                stderr=log_fh,
+            )
+
+            watcher_stop = threading.Event()
+
+            def watch_local_restore() -> None:
+                """If Toshi minimizes and restores the VNC window, wake Kasa FieldCraft frame."""
+                prev_viewable: Optional[bool] = None
+                while not watcher_stop.is_set() and not stop_event.is_set():
+                    wids = _find_visible_remote_wids()
+                    if wids:
+                        cur = _is_wid_viewable(wids[0])
+                        if cur is True and prev_viewable is False:
+                            _kasa_wakeup(kasa_host)
+                        if cur is not None:
+                            prev_viewable = cur
+                    else:
+                        if prev_viewable is True:
+                            prev_viewable = False
+                    watcher_stop.wait(0.4)
+
+            watcher = threading.Thread(target=watch_local_restore, daemon=True)
+            watcher.start()
+
+            vnc_rc: Optional[int] = None
+            while not stop_event.is_set():
+                vnc_rc = current_viewer.poll()
+                if vnc_rc is not None:
+                    break
+                if current_tunnel.poll() is not None:
+                    _log("SSH tunnel exited underneath viewer; restarting connection.")
+                    _terminate_proc(current_viewer)
+                    vnc_rc = current_viewer.poll()
+                    break
+                stop_event.wait(0.3)
+
+            watcher_stop.set()
+            vnc_elapsed = time.monotonic() - vnc_start_ts
+            tunnel_alive = current_tunnel is not None and current_tunnel.poll() is None
+            _terminate_proc(current_viewer)
+            _terminate_proc(current_tunnel)
+            current_viewer = None
+            current_tunnel = None
+            log_fh.close()
+
+            if stop_event.is_set():
+                _kasa_stop(last_host, reason="signal_stop")
+                break
+
+            # Fast-fail guard for invalid vncviewer CLI option (never tight-loop)
+            if vnc_rc not in (None, 0) and vnc_elapsed < 1.5 and LOG_PATH.exists():
+                try:
+                    with open(LOG_PATH, "r", encoding="utf-8", errors="ignore") as rf:
+                        rf.seek(log_pos_before)
+                        tail = rf.read()
+                    if "Unrecognized option" in tail:
+                        _notify("FieldCraft Remote Hatası", "vncviewer argüman hatası — /tmp/fieldcraft-remote.log kontrol edin.")
+                        _kasa_stop(last_host, reason="client_error")
+                        return 1
+                except OSError:
+                    pass
+
+            # Check if FieldCraft itself exited cleanly on Kasa (e.g., user clicked app's own X / Quit)
+            remote_exit_info: Optional[dict[str, Any]] = None
+            if not (vnc_rc == 0 and tunnel_alive):
+                remote_exit_info = _kasa_check_exit(last_host)
+
+            action = classify_vnc_exit(vnc_rc, tunnel_alive, remote_exit_info)
+            _log(
+                f"Viewer exited rc={vnc_rc}, tunnel_alive={tunnel_alive}, "
+                f"elapsed={vnc_elapsed:.1f}s, remote_exit={remote_exit_info} -> {action}"
+            )
+            if action == "clean_exit":
+                _kasa_stop(last_host, reason="client_closed")
+                return 0
+
+            if not disconnect_notified:
+                _notify(
+                    "FieldCraft Remote — Bağlantı Koptu",
+                    "Kasa oturumun korunuyor; otomatik yeniden bağlanılıyor...",
+                )
+                disconnect_notified = True
+
+            stop_event.wait(backoff)
+            backoff = min(4.0, backoff * 2.0)
+    finally:
+        try:
+            lock_fh.close()
+        except Exception:
+            pass
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=FieldCraft Remote
+GenericName=Finite Element Modeler (Kasa Remote)
+Comment=Open-source CAE/FEA/CFD running on Kasa server (auto-reconnecting VNC, auto-shutdown on close)
+Exec=/home/toshi/.local/bin/fieldcraft-remote %F
+Icon=/home/toshi/.local/share/icons/hicolor/256x256/apps/fieldcraft-remote.png
+Terminal=false
+StartupNotify=true
+StartupWMClass=TigerVNC Viewer
+Categories=Science;Graphics;3DGraphics;Engineering;
+Keywords=cae;fea;fem;cfd;finite element;mesh;hex;tet;solver;remote;kasa;vnc;
+MimeType=application/x-solidcraft;model/step;model/iges;model/stl;model/3mf;

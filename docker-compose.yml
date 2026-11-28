@@ -1,0 +1,43 @@
+services:
+  fieldcraft-kasa:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: fieldcraft-kasa
+    hostname: fieldcraft-kasa
+    restart: "no"
+    shm_size: "2gb"
+    devices:
+      - /dev/dri:/dev/dri
+    group_add:
+      - "44"
+      - "992"
+    ports:
+      - "127.0.0.1:5902:5902"
+    environment:
+      - DISPLAY=:1
+      - FIELDCRAFT_ON_KASA=1
+      - FIELDCRAFT_CONTROL_PORT=7070
+      - FIELDCRAFT_RECOVERY_DIR=/home/kasa/.local/share/fieldcraft/recovery
+      - FIELDCRAFT_CRASH_DIR=/home/kasa/.local/share/fieldcraft/crashes
+      - FIELDCRAFT_IDLE_SHUTDOWN_SEC=180
+      - WGPU_BACKEND=gl
+      - WGPU_POWER_PREF=high
+      - XDG_RUNTIME_DIR=/tmp/runtime-kasa
+      - DBUS_SESSION_BUS_ADDRESS=unix:path=/tmp/runtime-kasa/bus
+      - XDG_CURRENT_DESKTOP=GNOME
+      - RUST_LOG=info
+    volumes:
+      - ./squashfs-root:/opt/fieldcraft:ro
+      - type: bind
+        source: /home/kasa/mnt/toshi
+        target: /mnt/toshi
+        bind:
+          propagation: rslave
+      - ./state:/home/kasa/.local/share/fieldcraft:rw
+    healthcheck:
+      test: ["CMD-SHELL", "xdpyinfo -display :1 >/dev/null 2>&1"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+      start_period: 3s

@@ -1,0 +1,308 @@
+#!/usr/bin/env python3
+"""
+fieldcraft-kasa-ctl: Host-side Docker & session lifecycle controller on Kasa.
+
+Provides on-demand start (spins up the `fieldcraft-kasa` Docker container only
+when needed) and immediate, complete shutdown when closed so ZERO containers or
+FieldCraft processes remain running in the background on Kasa.
+"""
+from __future__ import annotations
+
+import fcntl
+import json
+import os
+import shlex
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any, Optional
+
+APP_DIR = Path(os.environ.get("FIELDCRAFT_KASA_DIR", "/home/kasa/apps/fieldcraft-kasa"))
+COMPOSE_FILE = APP_DIR / "docker-compose.yml"
+CONTAINER_NAME = os.environ.get("FIELDCRAFT_CONTAINER_NAME", "fieldcraft-kasa")
+STATE_DIR = APP_DIR / "state"
+EXIT_SENTINEL = STATE_DIR / ".session_exit"
+LOCK_FILE = Path("/tmp/fieldcraft-kasa-ctl.lock")
+
+
+def is_container_running(container_name: str = CONTAINER_NAME) -> bool:
+    try:
+        res = subprocess.run(
+            ["docker", "inspect", "-f", "{{.State.Running}}", container_name],
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+        )
+        return res.returncode == 0 and res.stdout.strip().lower() == "true"
+    except Exception:
+        return False
+
+
+def get_container_status(container_name: str = CONTAINER_NAME) -> str:
+    try:
+        res = subprocess.run(
+            ["docker", "inspect", "-f", "{{.State.Status}}", container_name],
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+        )
+        if res.returncode == 0:
+            return res.stdout.strip()
+    except Exception:
+        pass
+    return "absent"
+
+
+def read_session_exit(
+    sentinel_path: Path = EXIT_SENTINEL,
+    *,
+    max_age_sec: Optional[float] = 180.0,
+) -> Optional[dict[str, Any]]:
+    if not sentinel_path.exists():
+        return None
+    try:
+        data = json.loads(sentinel_path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return None
+        if max_age_sec is not None:
+            ts = float(data.get("ts", 0.0))
+            if (time.time() - ts) > max_age_sec:
+                return None
+        return data
+    except Exception:
+        return None
+
+
+def write_session_exit(
+    reason: str,
+    *,
+    overwrite: bool = False,
+    sentinel_path: Path = EXIT_SENTINEL,
+) -> bool:
+    if not overwrite and sentinel_path.exists():
+        return False
+    try:
+        sentinel_path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {"reason": reason, "ts": time.time()}
+        tmp = sentinel_path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(payload), encoding="utf-8")
+        os.replace(tmp, sentinel_path)
+        return True
+    except OSError:
+        return False
+
+
+def clear_session_exit(sentinel_path: Path = EXIT_SENTINEL) -> None:
+    try:
+        sentinel_path.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def _docker_exec(cmd: list[str], timeout: float = 25.0) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["docker", "exec", CONTAINER_NAME, *cmd],
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+    )
+
+
+def _wait_for_xvnc(timeout: float = 15.0) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if not is_container_running():
+            time.sleep(0.2)
+            continue
+        try:
+            res = _docker_exec(["xdpyinfo", "-display", ":1"], timeout=2.0)
+            if res.returncode == 0:
+                return True
+        except Exception:
+            pass
+        time.sleep(0.2)
+    return False
+
+
+def start(file_path: Optional[str] = None) -> dict[str, Any]:
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    clear_session_exit()
+
+    started_container = False
+    if not is_container_running():
+        started_container = True
+        up = subprocess.run(
+            ["docker", "compose", "-f", str(COMPOSE_FILE), "up", "-d"],
+            capture_output=True,
+            text=True,
+            timeout=30.0,
+        )
+        if up.returncode != 0:
+            return {
+                "ok": False,
+                "error": f"docker compose up failed: {up.stderr.strip() or up.stdout.strip()}",
+            }
+
+    if not _wait_for_xvnc(timeout=15.0):
+        return {"ok": False, "error": "Xvnc inside fieldcraft-kasa did not become ready"}
+
+    ensure_cmd = ["/usr/local/bin/kasa-session-ctl", "ensure"]
+    if file_path:
+        ensure_cmd.append(file_path)
+
+    res = _docker_exec(ensure_cmd, timeout=30.0)
+    app_status: dict[str, Any] = {}
+    if res.stdout.strip():
+        try:
+            app_status = json.loads(res.stdout.strip().splitlines()[-1])
+        except Exception:
+            app_status = {"raw": res.stdout.strip()}
+
+    ok = res.returncode == 0 and bool(app_status.get("running"))
+    return {
+        "ok": ok,
+        "started_container": started_container,
+        "container_running": is_container_running(),
+        "app": app_status,
+        "stderr": res.stderr.strip() if res.stderr else "",
+    }
+
+
+def stop(*, save_first: bool = True, reason: str = "client_closed") -> dict[str, Any]:
+    write_session_exit(reason, overwrite=False)
+
+    app_stop: Optional[dict[str, Any]] = None
+    if is_container_running():
+        cmd = ["/usr/local/bin/kasa-session-ctl", "stop", "--reason", reason]
+        if not save_first:
+            cmd.append("--no-save")
+        try:
+            res = _docker_exec(cmd, timeout=12.0)
+            if res.stdout.strip():
+                try:
+                    app_stop = json.loads(res.stdout.strip().splitlines()[-1])
+                except Exception:
+                    app_stop = {"raw": res.stdout.strip()}
+        except Exception as exc:
+            app_stop = {"error": str(exc)}
+
+        # Wait briefly for PID 1 to exit cleanly on its own
+        deadline = time.monotonic() + 4.0
+        while time.monotonic() < deadline and is_container_running():
+            time.sleep(0.2)
+
+        # Guarantee container is stopped
+        if is_container_running():
+            subprocess.run(
+                ["docker", "compose", "-f", str(COMPOSE_FILE), "stop", "-t", "5"],
+                capture_output=True,
+                text=True,
+                timeout=15.0,
+            )
+
+    running_after = is_container_running()
+    return {
+        "ok": not running_after,
+        "container_running": running_after,
+        "reason": reason,
+        "app_stop": app_stop,
+    }
+
+
+def check_exit() -> dict[str, Any]:
+    return {
+        "ok": True,
+        "container_running": is_container_running(),
+        "container_status": get_container_status(),
+        "exit_info": read_session_exit(max_age_sec=180.0),
+    }
+
+
+def wakeup() -> dict[str, Any]:
+    if not is_container_running():
+        return {"ok": False, "error": "container not running"}
+    res = _docker_exec(["/usr/local/bin/kasa-session-ctl", "wakeup"], timeout=6.0)
+    if res.returncode == 0 and res.stdout.strip():
+        try:
+            return json.loads(res.stdout.strip().splitlines()[-1])
+        except Exception:
+            pass
+    return {"ok": res.returncode == 0, "stderr": res.stderr.strip()}
+
+
+def save() -> dict[str, Any]:
+    if not is_container_running():
+        return {"ok": False, "error": "container not running"}
+    res = _docker_exec(["/usr/local/bin/kasa-session-ctl", "save"], timeout=8.0)
+    if res.stdout.strip():
+        try:
+            return json.loads(res.stdout.strip().splitlines()[-1])
+        except Exception:
+            pass
+    return {"ok": res.returncode == 0, "stderr": res.stderr.strip()}
+
+
+def status() -> dict[str, Any]:
+    running = is_container_running()
+    app: Optional[dict[str, Any]] = None
+    if running:
+        try:
+            res = _docker_exec(["/usr/local/bin/kasa-session-ctl", "status"], timeout=5.0)
+            if res.stdout.strip():
+                app = json.loads(res.stdout.strip().splitlines()[-1])
+        except Exception as exc:
+            app = {"error": str(exc)}
+    return {
+        "ok": True,
+        "container_name": CONTAINER_NAME,
+        "container_running": running,
+        "container_status": get_container_status(),
+        "app": app,
+        "exit_info": read_session_exit(max_age_sec=None),
+    }
+
+
+def main() -> int:
+    action = sys.argv[1] if len(sys.argv) > 1 else "status"
+    if action == "check-exit":
+        print(json.dumps(check_exit()))
+        return 0
+    if action == "status":
+        print(json.dumps(status()))
+        return 0
+    if action == "wakeup":
+        res = wakeup()
+        print(json.dumps(res))
+        return 0 if res.get("ok") else 1
+    if action == "save":
+        res = save()
+        print(json.dumps(res))
+        return 0 if res.get("ok") else 1
+
+    # Serialize mutating lifecycle operations (start / stop)
+    LOCK_FILE.parent.mkdir(parents=True, exist_ok=True)
+    with open(LOCK_FILE, "w", encoding="utf-8") as lock_fh:
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+        if action == "start":
+            fp = sys.argv[2] if len(sys.argv) > 2 and sys.argv[2] else None
+            res = start(fp)
+            print(json.dumps(res))
+            return 0 if res.get("ok") else 1
+        if action == "stop":
+            args = sys.argv[2:]
+            no_save = "--no-save" in args
+            reason = "client_closed"
+            for i, a in enumerate(args):
+                if a == "--reason" and i + 1 < len(args):
+                    reason = args[i + 1]
+            res = stop(save_first=not no_save, reason=reason)
+            print(json.dumps(res))
+            return 0 if res.get("ok") else 1
+
+    print(f"Unknown action: {action}", file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

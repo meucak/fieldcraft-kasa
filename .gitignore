@@ -1,0 +1,18 @@
+# Third-party binaries & extracted AppImage
+*.AppImage
+SHA256SUMS.txt
+squashfs-root/
+
+# Runtime state, recovery, logs, and temporary files
+state/
+workspace/
+*.token
+*.sock
+*.log
+*.tmp
+core.*
+
+# Python caches
+__pycache__/
+*.py[cod]
+.pytest_cache/

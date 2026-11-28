@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+CLI_BIN="/home/kasa/apps/fieldcraft-kasa/squashfs-root/usr/bin/fieldcraft-cli"
+CONTAINER_NAME="fieldcraft-kasa"
+
+# If --connect is requested and the Kasa Docker container is currently running,
+# bridge directly into the running FieldCraft instance inside the container.
+wants_connect=0
+for arg in "$@"; do
+    if [ "$arg" = "--connect" ]; then
+        wants_connect=1
+        break
+    fi
+done
+
+if [ "$wants_connect" -eq 1 ]; then
+    running="$(docker inspect -f '{{.State.Running}}' "$CONTAINER_NAME" 2>/dev/null || echo false)"
+    if [ "$running" = "true" ]; then
+        exec docker exec -i "$CONTAINER_NAME" /usr/local/bin/fieldcraft-cli "$@"
+    fi
+fi
+
+exec "$CLI_BIN" "$@"

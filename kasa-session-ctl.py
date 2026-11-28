@@ -325,7 +325,7 @@ def ensure(file_path: Optional[str] = None, wait_sec: float = 25.0) -> dict[str,
 
 
 def save() -> dict[str, Any]:
-    return control_call("engine.execute", {"command": "file.save", "params": {}}, timeout=5.0)
+    return control_call("engine.execute", {"command": "file.save", "params": {}}, timeout=2.0)
 
 
 def stop(
@@ -345,19 +345,19 @@ def stop(
             save_res = save()
 
         # Ask FieldCraft cleanly via control protocol AND SIGTERM (triggers clean on_exit + autosave)
-        control_call("app.quit", timeout=1.5)
+        control_call("app.quit", timeout=1.0)
         try:
             os.kill(pid, signal.SIGTERM)
         except ProcessLookupError:
             stopped = True
 
         if not stopped:
-            deadline = time.monotonic() + 4.0
+            deadline = time.monotonic() + 2.0
             while time.monotonic() < deadline:
                 if _find_fieldcraft_pid() is None:
                     stopped = True
                     break
-                time.sleep(0.15)
+                time.sleep(0.1)
 
         if not stopped:
             # Second SIGTERM per FieldCraft terminate.rs immediately ends a window blocked on modal prompt
@@ -366,12 +366,12 @@ def stop(
                 os.kill(pid, signal.SIGTERM)
             except ProcessLookupError:
                 stopped = True
-            deadline = time.monotonic() + 2.0
+            deadline = time.monotonic() + 1.5
             while not stopped and time.monotonic() < deadline:
                 if _find_fieldcraft_pid() is None:
                     stopped = True
                     break
-                time.sleep(0.15)
+                time.sleep(0.1)
 
         if not stopped:
             try:

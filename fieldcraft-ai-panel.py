@@ -26,6 +26,8 @@ import subprocess
 import sys
 import threading
 import time
+import traceback
+from collections import deque
 from pathlib import Path
 from typing import Any, Callable, Optional
 
@@ -33,6 +35,7 @@ STATE_FILE = Path(os.environ.get("FIELDCRAFT_AI_STATE", "/tmp/fieldcraft-kasa/ai
 PID_FILE = Path("/tmp/fieldcraft-kasa/ai-panel.pid")
 GUARD_PID_FILE = Path("/tmp/fieldcraft-kasa/window-guard.pid")
 AGY_BIN = os.environ.get("FIELDCRAFT_AGY_BIN", "/home/kasa/.local/bin/agy")
+SOLIDCRAFT_CLI_BIN = os.environ.get("FIELDCRAFT_SOLIDCRAFT_CLI", "/usr/local/bin/solidcraft-cli")
 CONTROL_PORT = int(os.environ.get("FIELDCRAFT_CONTROL_PORT", "7070"))
 PREFERRED_CWD = "/home/toshi/Belgeler/3d"
 FALLBACK_CWD = "/home/kasa"
@@ -44,16 +47,51 @@ SYSTEM_PROMPT_APPEND = (
     "You are the live FieldCraft AI assistant docked inside FieldCraft Remote on Kasa. "
     "The `fieldcraft` MCP server is connected LIVE to the open FieldCraft window on 127.0.0.1:7070, "
     "so every open, mesh, model setup, solve, show_results, screenshot, and save updates the user's "
-    "visible viewport immediately. Toshi's 3D CAD & CAE files live under /home/toshi/Belgeler/3d "
-    "and /home/toshi/Desktop. Follow the fieldcraft-meshing and fieldcraft-modelling skills, verify "
-    "units and physical plausibility, and respond concisely in the user's language (Turkish if they write Turkish)."
+    "visible viewport immediately. "
+    "When the `solidcraft` MCP server is available (headless SolidCraft CAD engine), you can directly "
+    "draw and model brand-new parametric 3D CAD parts from scratch on request (cubes, brackets, plates, "
+    "holes, fillets, flanges, enclosures, load pads, etc.): "
+    "1) Follow the `solidcraft-modeling` skill to build the part in SolidCraft and verify with `measure`. "
+    "2) Call `body_topology` on the body to note the 0-based index of each face (e.g. face 0, 1, 2...). "
+    "3) IMPORTANT compatibility rule: SolidCraft 0.45 writes `.sc` format 63 whereas FieldCraft 0.8.1 "
+    "reads `.solidcraft` up to format 57; therefore ALWAYS export from SolidCraft with "
+    "`export {\"path\": \"...3mf\", \"format\": \"3mf-tagged\"}` (and optionally also `save` `.sc` if "
+    "the user wants an editable CAD copy under `/home/toshi/Belgeler/3d/`). "
+    "4) Open that `.3mf` LIVE in FieldCraft via `fieldcraft` `open` (`geometry.import.mesh`), then mesh "
+    "it with `surface: 0` (e.g. `mesh` `hex` or `tet` with `{\"surface\": 0, \"size\": ..., \"order\": ...}`). "
+    "5) In `model.set.create`, the whole body is `{\"body\": \"<BodyName>\"}` and each tagged 3MF face is "
+    "referenced by its 0-based string index matching `body_topology` (`{\"body\": \"<BodyName>\", \"face\": \"0\"}`, "
+    "`\"1\"`, `\"2\"`, ...); verify sets with `model.set.resolve`, then define material, section, BCs, "
+    "loads, step, `check_model`, `solve`, and `show_results` live on screen. "
+    "For simple pure rectangular hex blocks without a CAD file, FieldCraft's native `mesh.block` also works. "
+    "Toshi's 3D CAD & CAE files live under /home/toshi/Belgeler/3d and /home/toshi/Desktop. "
+    "Verify units and physical plausibility, and respond concisely in the user's language "
+    "(Turkish if they write Turkish)."
 )
 
 STARTER_PROMPTS = [
+    (
+        "Parça çiz + statik analiz yap",
+        "100x20x10 mm C45 çelik konsol kirişi SolidCraft ile çizip kaydet, FieldCraft'ta canlı aç, hex mesh at, bir ucunu sabitleyip diğer ucuna 500 N yük uygula, statik çöz ve von Mises gerilmesini göster.",
+    ),
     ("Mevcut modeli incele", "Açık olan FieldCraft modelini inspect_model ile incele ve mevcut durumunu kısaca özetle."),
     ("Cantilever örneğini çöz", "Cantilever örneğini aç (file.sample cantilever), statik olarak çöz ve von Mises gerilmesini deforme şekil üzerinde göster, maksimum gerilme ve yer değiştirmeyi özetle."),
     ("Toshi 3D dosyalarını listele", "/home/toshi/Belgeler/3d klasöründeki SolidCraft (.sc/.solidcraft), STEP, STL ve FieldCraft dosyalarını listele."),
 ]
+
+
+def build_session_mcp_servers(solidcraft_bin: str = SOLIDCRAFT_CLI_BIN) -> list[dict[str, Any]]:
+    """Attach headless SolidCraft CAD MCP server to the ACP session when available."""
+    if solidcraft_bin and os.path.isfile(solidcraft_bin) and os.access(solidcraft_bin, os.X_OK):
+        return [
+            {
+                "name": "solidcraft",
+                "command": solidcraft_bin,
+                "args": ["mcp", "--headless", "--allow-any-path", "--compact"],
+                "env": [],
+            }
+        ]
+    return []
 
 
 def select_permission_option_id(options: list[dict[str, Any]]) -> str:
@@ -124,17 +162,31 @@ class AcpClient:
         self._models: list[dict[str, str]] = []
         self._current_model_id: Optional[str] = None
         self._ready = False
+        self._starting = False
         self._closing = False
+        self._last_stderr: deque[str] = deque(maxlen=12)
 
     @property
     def is_ready(self) -> bool:
         return self._ready and self._proc is not None and self._proc.poll() is None
 
-    def _emit(self, kind: str, **kwargs: Any) -> None:
+    def _emit(self, event_type: str, /, **kwargs: Any) -> None:
         try:
-            self._on_event({"type": kind, **kwargs})
+            payload = dict(kwargs)
+            payload["type"] = event_type
+            self._on_event(payload)
         except Exception:
             pass
+
+    def _fail_all_pending(self, message: str) -> None:
+        with self._lock:
+            queues = list(self._pending.values())
+            self._pending.clear()
+        for q in queues:
+            try:
+                q.put_nowait({"error": message})
+            except Exception:
+                pass
 
     def _send_raw(self, obj: dict[str, Any]) -> None:
         with self._lock:
@@ -158,7 +210,7 @@ class AcpClient:
                 self._pending.pop(req_id, None)
 
     def start(self) -> None:
-        if self.is_ready:
+        if self.is_ready or (self._starting and self._proc is not None and self._proc.poll() is None):
             return
         self.stop()
         self._closing = False
@@ -167,25 +219,81 @@ class AcpClient:
             self._emit("status", state="error", text="AGY bulunamadı")
             return
 
+        self._starting = True
+        self._last_stderr.clear()
         self._emit("status", state="busy", text="AGY ACP bağlanıyor…")
         env = dict(os.environ)
         env.setdefault("HOME", "/home/kasa")
-        self._proc = subprocess.Popen(
-            [agy, "acp"],
+        proc = subprocess.Popen(
+            [agy, "acp", "--dangerously-skip-permissions"],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             env=env,
         )
-        threading.Thread(target=self._read_loop, daemon=True).start()
-        threading.Thread(target=self._init_session_worker, daemon=True).start()
+        with self._lock:
+            self._proc = proc
+        threading.Thread(target=self._drain_stderr, args=(proc,), daemon=True).start()
+        threading.Thread(target=self._read_loop, args=(proc,), daemon=True).start()
+        threading.Thread(target=self._init_session_worker, args=(proc,), daemon=True).start()
 
-    def _read_loop(self) -> None:
-        proc = self._proc
-        if proc is None or proc.stdout is None:
+    def _drain_stderr(self, proc: subprocess.Popen[bytes]) -> None:
+        """Continuously drain child stderr so the 64KB pipe buffer can never deadlock `agy acp`."""
+        if proc.stderr is None:
             return
         try:
-            for raw in proc.stdout:
+            for raw in proc.stderr:
+                line = raw.decode("utf-8", errors="ignore").rstrip()
+                if not line:
+                    continue
+                self._last_stderr.append(line)
+                try:
+                    sys.stderr.write(f"[agy-acp] {line}\n")
+                    sys.stderr.flush()
+                except Exception:
+                    pass
+        except Exception:
+            pass
+
+    def _handle_message(self, msg: dict[str, Any]) -> None:
+        # Reply to one of our requests
+        if "id" in msg and ("result" in msg or "error" in msg) and "method" not in msg:
+            req_id = msg["id"]
+            with self._lock:
+                q = self._pending.get(req_id)
+            if q is not None:
+                q.put(msg)
+            return
+
+        # Server -> client permission prompt: auto-approve seamlessly
+        if "id" in msg and msg.get("method") == "session/request_permission":
+            opts = msg.get("params", {}).get("options", [])
+            opt_id = select_permission_option_id(opts if isinstance(opts, list) else [])
+            try:
+                self._send_raw(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": msg["id"],
+                        "result": {"outcome": {"outcome": "selected", "optionId": opt_id}},
+                    }
+                )
+            except Exception:
+                pass
+            return
+
+        # Streaming session updates
+        if msg.get("method") == "session/update":
+            params = msg.get("params", {})
+            upd = params.get("update", {}) if isinstance(params, dict) else {}
+            if isinstance(upd, dict):
+                self._handle_update(upd)
+
+    def _read_loop(self, proc: Optional[subprocess.Popen[bytes]] = None) -> None:
+        target = proc if proc is not None else self._proc
+        if target is None or target.stdout is None:
+            return
+        try:
+            for raw in target.stdout:
                 line = raw.decode("utf-8", errors="ignore").strip()
                 if not line:
                     continue
@@ -195,42 +303,24 @@ class AcpClient:
                     continue
                 if not isinstance(msg, dict):
                     continue
-
-                # Reply to one of our requests
-                if "id" in msg and ("result" in msg or "error" in msg) and "method" not in msg:
-                    req_id = msg["id"]
-                    with self._lock:
-                        q = self._pending.get(req_id)
-                    if q is not None:
-                        q.put(msg)
-                    continue
-
-                # Server -> client permission prompt: auto-approve seamlessly
-                if "id" in msg and msg.get("method") == "session/request_permission":
-                    opts = msg.get("params", {}).get("options", [])
-                    opt_id = select_permission_option_id(opts if isinstance(opts, list) else [])
-                    try:
-                        self._send_raw(
-                            {
-                                "jsonrpc": "2.0",
-                                "id": msg["id"],
-                                "result": {"outcome": {"outcome": "selected", "optionId": opt_id}},
-                            }
-                        )
-                    except Exception:
-                        pass
-                    continue
-
-                # Streaming session updates
-                if msg.get("method") == "session/update":
-                    params = msg.get("params", {})
-                    upd = params.get("update", {}) if isinstance(params, dict) else {}
-                    if isinstance(upd, dict):
-                        self._handle_update(upd)
+                try:
+                    self._handle_message(msg)
+                except Exception:
+                    traceback.print_exc(file=sys.stderr)
+                    sys.stderr.flush()
         finally:
-            self._ready = False
-            if not self._closing:
-                self._emit("status", state="error", text="ACP bağlantısı kapandı")
+            with self._lock:
+                is_current = self._proc is target
+            if is_current:
+                self._ready = False
+                self._starting = False
+                self._fail_all_pending("ACP bağlantısı kapandı")
+                if not self._closing:
+                    rc = target.poll()
+                    if rc is not None:
+                        sys.stderr.write(f"[fieldcraft-ai-panel] agy acp exited rc={rc}\n")
+                        sys.stderr.flush()
+                    self._emit("status", state="error", text="ACP bağlantısı kapandı")
 
     def _handle_update(self, upd: dict[str, Any]) -> None:
         su = upd.get("sessionUpdate")
@@ -242,47 +332,57 @@ class AcpClient:
         elif su == "agent_thought_chunk":
             self._emit("thinking")
         elif su in ("tool_call", "tool_call_update"):
+            title = upd.get("title") or upd.get("name") or ""
             self._emit(
                 "tool",
                 tool_id=str(upd.get("toolCallId", "")),
-                title=str(upd.get("title") or upd.get("kind") or "Araç"),
+                title=str(title),
                 status=str(upd.get("status", "in_progress")),
-                kind=str(upd.get("kind", "")),
+                tool_kind=str(upd.get("kind", "")),
             )
 
-    def _init_session_worker(self) -> None:
+    def _init_session_worker(self, proc: subprocess.Popen[bytes]) -> None:
         try:
             init = self._request(
                 "initialize",
                 {
                     "protocolVersion": 1,
-                    "clientInfo": {"name": "fieldcraft-remote-ai", "version": "1.0.0"},
+                    "clientInfo": {"name": "fieldcraft-remote-ai", "version": "1.1.0"},
                     "clientCapabilities": {},
                 },
                 timeout=25.0,
             )
+            if self._proc is not proc:
+                return
             if "error" in init:
                 self._emit("status", state="error", text=f"Init hatası: {init['error']}")
                 return
             self._create_session()
         except Exception as exc:
-            self._emit("status", state="error", text=f"Başlatma hatası: {exc}")
+            if self._proc is proc:
+                self._emit("status", state="error", text=f"Başlatma hatası: {exc}")
+        finally:
+            with self._lock:
+                if self._proc is proc:
+                    self._starting = False
 
     def _create_session(self) -> None:
-        # Global ~/.gemini/config/mcp_config.json already registers `fieldcraft` ->
+        # Global ~/.gemini/config/mcp_config.json registers live `fieldcraft` ->
         # /usr/local/bin/fieldcraft-cli mcp --connect 127.0.0.1:7070 inside the container.
+        # In addition, attach headless `solidcraft` CAD MCP when /usr/local/bin/solidcraft-cli
+        # is mounted so users can ask the AI to draw + simulate brand-new 3D parts in one shot.
         sess = self._request(
             "session/new",
             {
                 "cwd": _choose_cwd(),
-                "mcpServers": [],
+                "mcpServers": build_session_mcp_servers(),
                 "_meta": {
                     "antigravity": {
                         "systemPrompt": {"append": SYSTEM_PROMPT_APPEND},
                     }
                 },
             },
-            timeout=35.0,
+            timeout=45.0,
         )
         if "error" in sess or "result" not in sess:
             self._emit("status", state="error", text=f"Oturum hatası: {sess.get('error')}")
@@ -342,9 +442,12 @@ class AcpClient:
     def send_prompt(self, text: str) -> None:
         def _worker() -> None:
             if not self.is_ready:
-                self.start()
-                deadline = time.monotonic() + 35.0
+                if not self._starting:
+                    self.start()
+                deadline = time.monotonic() + 45.0
                 while time.monotonic() < deadline and not self.is_ready:
+                    if not self._starting and (self._proc is None or self._proc.poll() is not None):
+                        break
                     time.sleep(0.15)
             if not self.is_ready or not self._session_id:
                 self._emit("turn_done", error="AGY ACP bağlantısı hazır değil.")
@@ -386,8 +489,11 @@ class AcpClient:
     def stop(self) -> None:
         self._closing = True
         self._ready = False
-        proc = self._proc
-        self._proc = None
+        self._starting = False
+        self._fail_all_pending("ACP oturumu kapatıldı")
+        with self._lock:
+            proc = self._proc
+            self._proc = None
         if proc is not None and proc.poll() is None:
             try:
                 if proc.stdin:
@@ -623,6 +729,7 @@ def run_gui() -> int:
             self.current_assistant_label: Optional[Gtk.Label] = None
             self.current_assistant_text: str = ""
             self.tool_widgets: dict[str, Gtk.Label] = {}
+            self.tool_titles: dict[str, str] = {}
             self.empty_box: Optional[Gtk.Box] = None
 
             self.acp = AcpClient(on_event=lambda ev: GLib.idle_add(self._handle_acp_event, ev))
@@ -715,7 +822,8 @@ def run_gui() -> int:
             self.model_combo.append_text("Gemini AGY Kasa (bağlanıyor…)")
             self.model_combo.set_active(0)
             self.model_combo.connect("changed", self._on_model_changed)
-            mcp_lbl = Gtk.Label(label="MCP • Canlı")
+            mcp_badge = "MCP • CAD + CAE" if build_session_mcp_servers() else "MCP • Canlı"
+            mcp_lbl = Gtk.Label(label=mcp_badge)
             mcp_lbl.get_style_context().add_class("fc-mcp-tag")
             sub.pack_start(self.model_combo, True, True, 0)
             sub.pack_end(mcp_lbl, False, False, 0)
@@ -773,13 +881,18 @@ def run_gui() -> int:
         def _show_empty_state(self) -> None:
             box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
             box.set_margin_top(16)
-            intro = Gtk.Label(
-                label=(
+            intro_text = (
+                "FieldCraft (canlı CAE) + SolidCraft (CAD) bağlı.\n"
+                "Sıfırdan 3D parça çizer, ekranda açar, mesh,\n"
+                "malzeme, yük, çözüm ve sonuçları oluşturur."
+                if build_session_mcp_servers()
+                else (
                     "FieldCraft penceresine canlı MCP ile bağlı.\n"
                     "Mesh, malzeme, yük, sınır koşulu, çözüm ve\n"
                     "sonuçları doğrudan ekranda oluşturur."
                 )
             )
+            intro = Gtk.Label(label=intro_text)
             intro.set_line_wrap(True)
             intro.set_xalign(0.0)
             intro.get_style_context().add_class("fc-msg-text")
@@ -840,9 +953,11 @@ def run_gui() -> int:
 
         def _update_tool_pill(self, tool_id: str, title: str, status: str) -> None:
             self._clear_empty_state()
+            key = tool_id or title or "mcp"
+            resolved_title = title.strip() or self.tool_titles.get(key) or "Araç"
+            self.tool_titles[key] = resolved_title
             icon = "✓" if status == "completed" else ("✗" if status in ("failed", "error") else "⏳")
-            label_text = f"{icon}  {title}"
-            key = tool_id or title
+            label_text = f"{icon}  {resolved_title}"
             if key in self.tool_widgets:
                 self.tool_widgets[key].set_text(label_text)
             else:
@@ -907,6 +1022,7 @@ def run_gui() -> int:
             self.current_assistant_label = None
             self.current_assistant_text = ""
             self.tool_widgets.clear()
+            self.tool_titles.clear()
             self._set_generating(True)
             self.acp.send_prompt(text)
 
@@ -919,6 +1035,7 @@ def run_gui() -> int:
             self.current_assistant_label = None
             self.current_assistant_text = ""
             self.tool_widgets.clear()
+            self.tool_titles.clear()
             self._show_empty_state()
             self.acp.new_session()
 

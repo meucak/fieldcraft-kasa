@@ -245,6 +245,7 @@ class TestInfraAndZeroBackgroundConfig(unittest.TestCase):
 
         self.assertIn("/home/kasa/.local/bin/agy:/home/kasa/.local/bin/agy:ro", compose)
         self.assertIn("/home/kasa/.gemini:/home/kasa/.gemini:rw", compose)
+        self.assertIn("solidcraft-cli:/usr/local/bin/solidcraft-cli:ro", compose)
         self.assertIn("fieldcraft-ai-panel", dockerfile)
         self.assertIn("fieldcraft-mcp-proxy", dockerfile)
         self.assertIn("fieldcraft-ai-panel", entrypoint)
@@ -309,6 +310,140 @@ class TestMcpProxyAndAiPanel(unittest.TestCase):
             {"optionId": "opt_always", "kind": "allow_always"},
         ]
         self.assertEqual(panel.select_permission_option_id(opts), "opt_always")
+
+    def test_ai_panel_handles_tool_call_and_update_without_kind_collision(self):
+        panel = _load_script_module("_fc_ai_panel_tool", ROOT / "fieldcraft-ai-panel.py")
+        events: list[dict] = []
+        acp = panel.AcpClient(on_event=events.append)
+
+        acp._handle_update(
+            {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "call_1",
+                "name": "mcp_fieldcraft_inspect_model",
+                "title": "Run mcp_fieldcraft_inspect_model",
+                "status": "in_progress",
+                "kind": "other",
+            }
+        )
+        acp._handle_update(
+            {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "call_1",
+                "status": "completed",
+                "kind": "other",
+            }
+        )
+
+        self.assertEqual(len(events), 2)
+        self.assertEqual(events[0]["type"], "tool")
+        self.assertEqual(events[0]["tool_id"], "call_1")
+        self.assertEqual(events[0]["status"], "in_progress")
+        self.assertEqual(events[1]["type"], "tool")
+        self.assertEqual(events[1]["status"], "completed")
+
+    def test_ai_panel_read_loop_processes_tools_and_unblocks_pending_on_eof(self):
+        import io
+        import queue
+
+        panel = _load_script_module("_fc_ai_panel_loop", ROOT / "fieldcraft-ai-panel.py")
+        events: list[dict] = []
+        acp = panel.AcpClient(on_event=events.append)
+
+        stream_lines = [
+            json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "update": {
+                            "sessionUpdate": "tool_call",
+                            "toolCallId": "tc-1",
+                            "title": "Read skill",
+                            "status": "in_progress",
+                            "kind": "read",
+                        }
+                    },
+                }
+            ),
+            json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "update": {
+                            "sessionUpdate": "agent_message_chunk",
+                            "content": {"type": "text", "text": "Merhaba"},
+                        }
+                    },
+                }
+            ),
+        ]
+
+        class _FakeProc:
+            def __init__(self, lines):
+                self.stdout = io.BytesIO(("\n".join(lines) + "\n").encode("utf-8"))
+                self.stdin = io.BytesIO()
+
+            def poll(self):
+                return 0
+
+        fake_proc = _FakeProc(stream_lines)
+        acp._proc = fake_proc
+        acp._ready = True
+        pending_q: queue.Queue = queue.Queue(maxsize=1)
+        acp._pending[42] = pending_q
+
+        acp._read_loop(fake_proc)
+
+        types = [e["type"] for e in events]
+        self.assertIn("tool", types)
+        self.assertIn("chunk", types)
+        self.assertIn("status", types)
+        self.assertFalse(acp._ready)
+        # Pending request must be immediately unblocked on EOF instead of hanging for 900s
+        reply = pending_q.get(timeout=0.5)
+        self.assertIn("error", reply)
+
+    def test_ai_panel_stale_read_loop_does_not_clobber_new_process(self):
+        import io
+
+        panel = _load_script_module("_fc_ai_panel_race", ROOT / "fieldcraft-ai-panel.py")
+        events: list[dict] = []
+        acp = panel.AcpClient(on_event=events.append)
+
+        class _FakeProc:
+            def __init__(self):
+                self.stdout = io.BytesIO(b"")
+
+            def poll(self):
+                return None
+
+        old_proc = _FakeProc()
+        new_proc = _FakeProc()
+        acp._proc = new_proc
+        acp._ready = True
+
+        acp._read_loop(old_proc)
+
+        self.assertTrue(acp._ready)
+        self.assertEqual(events, [])
+
+    def test_ai_panel_session_mcp_servers_adds_solidcraft_when_executable(self):
+        panel = _load_script_module("_fc_ai_panel_mcp", ROOT / "fieldcraft-ai-panel.py")
+        with tempfile.TemporaryDirectory() as td:
+            fake_bin = Path(td) / "solidcraft-cli"
+            fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            fake_bin.chmod(0o755)
+
+            servers = panel.build_session_mcp_servers(str(fake_bin))
+            self.assertEqual(len(servers), 1)
+            self.assertEqual(servers[0]["name"], "solidcraft")
+            self.assertEqual(servers[0]["command"], str(fake_bin))
+            self.assertIn("--headless", servers[0]["args"])
+            self.assertIn("--allow-any-path", servers[0]["args"])
+
+            self.assertEqual(panel.build_session_mcp_servers(str(Path(td) / "missing")), [])
 
 
 if __name__ == "__main__":

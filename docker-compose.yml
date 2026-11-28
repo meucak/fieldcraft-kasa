@@ -37,6 +37,7 @@ services:
       - ./state:/home/kasa/.local/share/fieldcraft:rw
       - /home/kasa/.local/bin/agy:/home/kasa/.local/bin/agy:ro
       - /home/kasa/.gemini:/home/kasa/.gemini:rw
+      - /home/kasa/apps/solidcraft-kasa/squashfs-root/usr/bin/solidcraft-cli:/usr/local/bin/solidcraft-cli:ro
     healthcheck:
       test: ["CMD-SHELL", "xdpyinfo -display :1 >/dev/null 2>&1"]
       interval: 5s

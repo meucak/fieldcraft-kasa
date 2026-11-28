@@ -301,7 +301,7 @@ def _kasa_stop(kasa_host: str, reason: str = "client_closed") -> bool:
     ok, data = _kasa_exec_json(
         kasa_host,
         f"{KASA_CTL_BIN} stop --reason {shlex.quote(reason)}",
-        timeout=20.0,
+        timeout=25.0,
     )
     _log(f"Kasa stop result: ok={ok} data={data}")
     return ok

@@ -131,15 +131,18 @@ cleanup() {
     return
   fi
   CLEANED_UP=1
-  /usr/local/bin/kasa-session-ctl stop --no-container-kill --reason container_stop >/dev/null 2>&1 || true
-  kill "$AI_PANEL_PID" 2>/dev/null || true
-  kill "$GUARD_PID" 2>/dev/null || true
+  /usr/local/bin/kasa-session-ctl stop --no-container-kill --no-save --reason container_stop >/dev/null 2>&1 || true
+  kill "$AI_PANEL_PID" "$GUARD_PID" "$OPENBOX_PID" "$DBUS_PID" 2>/dev/null || true
   [ -n "$PORTAL_PID" ] && kill "$PORTAL_PID" 2>/dev/null || true
   [ -n "$PORTAL_GTK_PID" ] && kill "$PORTAL_GTK_PID" 2>/dev/null || true
-  kill "$OPENBOX_PID" 2>/dev/null || true
-  kill "$DBUS_PID" 2>/dev/null || true
   kill "$XVNC_PID" 2>/dev/null || true
-  wait "$XVNC_PID" 2>/dev/null || true
+  for _ in $(seq 1 15); do
+    if ! kill -0 "$XVNC_PID" 2>/dev/null; then
+      break
+    fi
+    sleep 0.1
+  done
+  kill -9 "$XVNC_PID" 2>/dev/null || true
   exit 0
 }
 trap cleanup TERM INT

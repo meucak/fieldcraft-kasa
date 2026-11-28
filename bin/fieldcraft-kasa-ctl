@@ -188,17 +188,17 @@ def stop(*, save_first: bool = True, reason: str = "client_closed") -> dict[str,
             app_stop = {"error": str(exc)}
 
         # Wait briefly for PID 1 to exit cleanly on its own
-        deadline = time.monotonic() + 4.0
+        deadline = time.monotonic() + 3.5
         while time.monotonic() < deadline and is_container_running():
-            time.sleep(0.2)
+            time.sleep(0.15)
 
         # Guarantee container is stopped
         if is_container_running():
             subprocess.run(
-                ["docker", "compose", "-f", str(COMPOSE_FILE), "stop", "-t", "5"],
+                ["docker", "compose", "-f", str(COMPOSE_FILE), "stop", "-t", "3"],
                 capture_output=True,
                 text=True,
-                timeout=15.0,
+                timeout=12.0,
             )
 
     running_after = is_container_running()

@@ -1,16 +1,19 @@
 #!/usr/bin/env python3
 """
-fieldcraft-window-guard: Lightweight X11 Window Guardian + VNC Connect Wakeup
-+ Orphan Idle Auto-Shutdown daemon for the FieldCraft Kasa Docker container.
+fieldcraft-window-guard: Lightweight X11 Window Guardian + AI Sidebar Tiler
++ VNC Connect Wakeup + Orphan Idle Auto-Shutdown daemon for FieldCraft Remote.
 
 Responsibilities:
 1. Prevents minimize-to-black-screen when clicking FieldCraft's client-side minimize
    button inside Xvnc (where there is no taskbar to restore an iconified window).
-2. Forces X11 Expose + harmless 1px pointer nudge whenever a TigerVNC client
+2. Tiles FieldCraft cleanly alongside the docked `fieldcraft-ai-panel` sidebar (or
+   parks the compact `fieldcraft-ai-toggle` pill at bottom-right when collapsed),
+   always respecting FieldCraft's 960px minimum width so zero UI ever overlaps.
+3. Forces X11 Expose + harmless 1px pointer nudge whenever a TigerVNC client
    connects/reconnects so reactive egui/wgpu presents a fresh frame immediately.
-3. Protects open GTK FileChooser / Save dialogs (`xdg-desktop-portal-gtk` or `zenity`)
+4. Protects open GTK FileChooser / Save dialogs (`xdg-desktop-portal-gtk` or `zenity`)
    so FieldCraft never raises over and buries an active file dialog.
-4. Enforces zero background residency on Kasa: if 0 VNC clients are connected for
+5. Enforces zero background residency on Kasa: if 0 VNC clients are connected for
    `FIELDCRAFT_IDLE_SHUTDOWN_SEC` seconds (default 180s) AND no solver/mesher job is
    running, gracefully saves/quits FieldCraft and stops the container.
 """
@@ -30,12 +33,20 @@ from typing import Optional
 
 DISPLAY_NAME = os.environ.get("DISPLAY", ":1")
 XVNC_LOG = Path(os.environ.get("FIELDCRAFT_XVNC_LOG", "/tmp/fieldcraft-kasa/xvnc.log"))
+AI_STATE_FILE = Path(os.environ.get("FIELDCRAFT_AI_STATE", "/tmp/fieldcraft-kasa/ai-panel.json"))
+PID_FILE = Path("/tmp/fieldcraft-kasa/window-guard.pid")
 VNC_PORT = int(os.environ.get("FIELDCRAFT_VNC_PORT", "5902"))
 IDLE_SHUTDOWN_SEC = int(os.environ.get("FIELDCRAFT_IDLE_SHUTDOWN_SEC", "180"))
+MIN_FIELDCRAFT_WIDTH = 960
+PILL_WIDTH = 112
+PILL_HEIGHT = 26
+
 FIELDCRAFT_CLASSES = (
     "io.github.tangencylabs.fieldcraft",
     "fieldcraft",
 )
+AI_PANEL_CLASS = "fieldcraft-ai-panel"
+AI_TOGGLE_CLASS = "fieldcraft-ai-toggle"
 DIALOG_CLASSES = (
     "xdg-desktop-portal-gtk",
     "Xdg-desktop-portal-gtk",
@@ -107,6 +118,18 @@ class _X11Helper:
             lib.XFlush.restype = ctypes.c_int
             lib.XSync.argtypes = [ctypes.c_void_p, ctypes.c_int]
             lib.XSync.restype = ctypes.c_int
+            lib.XInternAtom.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]
+            lib.XInternAtom.restype = ctypes.c_ulong
+            lib.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
+            lib.XDefaultRootWindow.restype = ctypes.c_ulong
+            lib.XSendEvent.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_ulong,
+                ctypes.c_int,
+                ctypes.c_long,
+                ctypes.c_void_p,
+            ]
+            lib.XSendEvent.restype = ctypes.c_int
             self._lib = lib
         except OSError:
             self._lib = None
@@ -147,6 +170,78 @@ class _X11Helper:
         except Exception:
             return False
 
+    def unmaximize(self, wid: int) -> bool:
+        """Remove _NET_WM_STATE_MAXIMIZED_{HORZ,VERT} so Openbox honors tiled resize."""
+        dpy = self._ensure_dpy()
+        if not dpy or self._lib is None:
+            return False
+        try:
+            class _XClientMessageEvent(ctypes.Structure):
+                _fields_ = [
+                    ("type", ctypes.c_int),
+                    ("serial", ctypes.c_ulong),
+                    ("send_event", ctypes.c_int),
+                    ("display", ctypes.c_void_p),
+                    ("window", ctypes.c_ulong),
+                    ("message_type", ctypes.c_ulong),
+                    ("format", ctypes.c_int),
+                    ("data_l", ctypes.c_long * 5),
+                    ("pad", ctypes.c_long * 16),
+                ]
+
+            root = self._lib.XDefaultRootWindow(dpy)
+            wm_state = self._lib.XInternAtom(dpy, b"_NET_WM_STATE", 0)
+            max_h = self._lib.XInternAtom(dpy, b"_NET_WM_STATE_MAXIMIZED_HORZ", 0)
+            max_v = self._lib.XInternAtom(dpy, b"_NET_WM_STATE_MAXIMIZED_VERT", 0)
+            ev = _XClientMessageEvent()
+            ev.type = 33  # ClientMessage
+            ev.window = wid
+            ev.message_type = wm_state
+            ev.format = 32
+            ev.data_l[0] = 0  # _NET_WM_STATE_REMOVE
+            ev.data_l[1] = max_h
+            ev.data_l[2] = max_v
+            ev.data_l[3] = 2  # source indication: pager/controller
+            # SubstructureNotifyMask (1<<19) | SubstructureRedirectMask (1<<20)
+            self._lib.XSendEvent(dpy, root, 0, (1 << 19) | (1 << 20), ctypes.byref(ev))
+            self._lib.XSync(dpy, 0)
+            return True
+        except Exception:
+            return False
+
+
+def compute_tile_layout(
+    root_w: int,
+    root_h: int,
+    ai_open: bool,
+    requested_width: int = 380,
+) -> dict[str, tuple[int, int, int, int]]:
+    """Compute non-overlapping pixel geometry for FieldCraft + AI sidebar/toggle pill."""
+    if ai_open and root_w >= (MIN_FIELDCRAFT_WIDTH + 300):
+        max_side = root_w - MIN_FIELDCRAFT_WIDTH
+        side_w = max(300, min(requested_width, max_side))
+        fc_w = root_w - side_w
+        return {
+            "fieldcraft": (0, 0, fc_w, root_h),
+            "ai_panel": (fc_w, 0, side_w, root_h),
+        }
+    pill_x = max(8, root_w - PILL_WIDTH - 10)
+    pill_y = max(4, root_h - PILL_HEIGHT - 4)
+    return {
+        "fieldcraft": (0, 0, root_w, root_h),
+        "ai_toggle": (pill_x, pill_y, PILL_WIDTH, PILL_HEIGHT),
+    }
+
+
+def read_ai_panel_state(state_file: Path = AI_STATE_FILE) -> tuple[bool, int]:
+    try:
+        data = json.loads(state_file.read_text(encoding="utf-8"))
+        if isinstance(data, dict) and data.get("open"):
+            return True, int(data.get("width") or 380)
+    except Exception:
+        pass
+    return False, 0
+
 
 def count_established_vnc_clients(
     port: int = VNC_PORT,
@@ -181,20 +276,28 @@ def _run_x(args: list[str], display: str = DISPLAY_NAME, timeout: float = 2.0) -
         return 1, ""
 
 
+def _find_wids_by_class(cls: str, display: str = DISPLAY_NAME, only_visible: bool = False) -> list[int]:
+    cmd = ["xdotool", "search"]
+    if only_visible:
+        cmd.append("--onlyvisible")
+    cmd.extend(["--class", cls])
+    rc, out = _run_x(cmd, display=display)
+    if rc != 0:
+        return []
+    return [int(s.strip()) for s in out.splitlines() if s.strip().isdigit()]
+
+
 def find_fieldcraft_wids(display: str = DISPLAY_NAME) -> list[int]:
+    excluded = set(_find_wids_by_class(AI_PANEL_CLASS, display=display)) | set(
+        _find_wids_by_class(AI_TOGGLE_CLASS, display=display)
+    )
     seen: set[int] = set()
     wids: list[int] = []
     for cls in FIELDCRAFT_CLASSES:
-        rc, out = _run_x(["xdotool", "search", "--class", cls], display=display)
-        if rc != 0:
-            continue
-        for line in out.splitlines():
-            s = line.strip()
-            if s.isdigit():
-                wid = int(s)
-                if wid not in seen:
-                    seen.add(wid)
-                    wids.append(wid)
+        for wid in _find_wids_by_class(cls, display=display):
+            if wid not in seen and wid not in excluded:
+                seen.add(wid)
+                wids.append(wid)
         if wids:
             break
     return wids
@@ -205,16 +308,10 @@ def find_dialog_wids(display: str = DISPLAY_NAME) -> list[int]:
     seen: set[int] = set()
     wids: list[int] = []
     for cls in DIALOG_CLASSES:
-        rc, out = _run_x(["xdotool", "search", "--onlyvisible", "--class", cls], display=display)
-        if rc != 0:
-            continue
-        for line in out.splitlines():
-            s = line.strip()
-            if s.isdigit():
-                wid = int(s)
-                if wid not in seen:
-                    seen.add(wid)
-                    wids.append(wid)
+        for wid in _find_wids_by_class(cls, display=display, only_visible=True):
+            if wid not in seen:
+                seen.add(wid)
+                wids.append(wid)
     return wids
 
 
@@ -266,13 +363,12 @@ def ensure_window_visible(
     force_redraw: bool = False,
     x11: Optional[_X11Helper] = None,
 ) -> dict:
-    """Guarantee FieldCraft window is mapped, unminimized, sized to display, and repainted,
+    """Guarantee FieldCraft window is mapped, tiled with AI sidebar/pill, and repainted,
     while keeping any open FileChooser/Save dialog raised and focused on top."""
     wids = find_fieldcraft_wids(display=display)
-    if not wids:
-        return {"ok": True, "wids": [], "restored": False, "redrawn": False, "dialog_wids": []}
-
     root_w, root_h = get_display_geometry(display=display)
+    ai_open, req_w = read_ai_panel_state()
+    layout = compute_tile_layout(root_w or 1366, root_h or 710, ai_open, req_w or 380)
     dialog_wids = find_dialog_wids(display=display)
     own_x11 = x11 is None
     helper = x11 if x11 is not None else _X11Helper(display)
@@ -280,27 +376,64 @@ def ensure_window_visible(
     redrawn = False
 
     try:
+        fc_x, fc_y, fc_w, fc_h = layout["fieldcraft"]
         for wid in wids:
             hidden = is_window_hidden_or_iconic(wid, display=display, x11=helper)
             if hidden or force_redraw:
                 if hidden:
                     restored = True
                     _run_x(["xdotool", "windowmap", str(wid)], display=display)
-                if not dialog_wids:
+                if not dialog_wids and not ai_open:
                     _run_x(["xdotool", "windowactivate", str(wid)], display=display)
                     _run_x(["xdotool", "windowraise", str(wid)], display=display)
                 if root_w and root_h:
+                    helper.unmaximize(wid)
                     _run_x(
-                        ["xdotool", "windowmove", str(wid), "0", "0", "windowsize", str(wid), str(root_w), str(root_h)],
+                        [
+                            "xdotool",
+                            "windowmove", str(wid), str(fc_x), str(fc_y),
+                            "windowsize", str(wid), str(fc_w), str(fc_h),
+                        ],
                         display=display,
                     )
                 helper.send_expose(wid)
                 redrawn = True
+
+        # Tile AI sidebar or park launcher pill cleanly
+        if "ai_panel" in layout:
+            px, py, pw, ph = layout["ai_panel"]
+            for pwid in _find_wids_by_class(AI_PANEL_CLASS, display=display, only_visible=True):
+                _run_x(
+                    [
+                        "xdotool",
+                        "windowmove", str(pwid), str(px), str(py),
+                        "windowsize", str(pwid), str(pw), str(ph),
+                    ],
+                    display=display,
+                )
+                if not dialog_wids:
+                    _run_x(["xdotool", "windowraise", str(pwid)], display=display)
+                helper.send_expose(pwid)
+        elif "ai_toggle" in layout:
+            tx, ty, tw, th = layout["ai_toggle"]
+            for twid in _find_wids_by_class(AI_TOGGLE_CLASS, display=display, only_visible=True):
+                _run_x(
+                    [
+                        "xdotool",
+                        "windowmove", str(twid), str(tx), str(ty),
+                        "windowsize", str(twid), str(tw), str(th),
+                    ],
+                    display=display,
+                )
+                if not dialog_wids:
+                    _run_x(["xdotool", "windowraise", str(twid)], display=display)
+                helper.send_expose(twid)
+
         for dwid in dialog_wids:
             _run_x(["xdotool", "windowraise", str(dwid)], display=display)
             _run_x(["xdotool", "windowactivate", str(dwid)], display=display)
             helper.send_expose(dwid)
-        if restored or force_redraw:
+        if wids and (restored or force_redraw):
             _nudge_pointer(display=display)
     finally:
         if own_x11:
@@ -312,6 +445,7 @@ def ensure_window_visible(
         "restored": restored,
         "redrawn": redrawn,
         "dialog_wids": dialog_wids,
+        "ai_open": ai_open,
     }
 
 
@@ -339,15 +473,24 @@ def _log(msg: str) -> None:
 def run_daemon() -> int:
     stop_event = threading.Event()
     wakeup_event = threading.Event()
+    layout_event = threading.Event()
     lock = threading.Lock()
     x11 = _X11Helper(DISPLAY_NAME)
+
+    PID_FILE.parent.mkdir(parents=True, exist_ok=True)
+    PID_FILE.write_text(f"{os.getpid()}\n", encoding="utf-8")
 
     def _handle_sig(_signum, _frame) -> None:
         stop_event.set()
         wakeup_event.set()
+        layout_event.set()
+
+    def _handle_layout_sig(_signum, _frame) -> None:
+        layout_event.set()
 
     signal.signal(signal.SIGTERM, _handle_sig)
     signal.signal(signal.SIGINT, _handle_sig)
+    signal.signal(signal.SIGUSR1, _handle_layout_sig)
 
     def tail_xvnc_log() -> None:
         """Trigger immediate unminimize + redraw whenever a VNC viewer connects/reconnects."""
@@ -435,12 +578,14 @@ def run_daemon() -> int:
     t_idle.start()
 
     _log(
-        f"Started on DISPLAY={DISPLAY_NAME} (watching FieldCraft minimize, VNC connects, "
+        f"Started on DISPLAY={DISPLAY_NAME} (watching FieldCraft minimize, AI layout, VNC connects, "
         f"idle_shutdown={IDLE_SHUTDOWN_SEC}s)"
     )
 
     cached_wids: list[int] = []
     last_scan = 0.0
+    last_geom: tuple[Optional[int], Optional[int]] = (None, None)
+    last_ai_state: tuple[bool, int] = (False, 0)
 
     try:
         while not stop_event.is_set():
@@ -448,6 +593,16 @@ def run_daemon() -> int:
             if not cached_wids or (now - last_scan) >= 2.0:
                 cached_wids = find_fieldcraft_wids(DISPLAY_NAME)
                 last_scan = now
+
+            cur_geom = get_display_geometry(DISPLAY_NAME)
+            cur_ai_state = read_ai_panel_state()
+            layout_dirty = layout_event.is_set() or (cur_geom != last_geom) or (cur_ai_state != last_ai_state)
+            if layout_dirty:
+                layout_event.clear()
+                last_geom = cur_geom
+                last_ai_state = cur_ai_state
+                with lock:
+                    ensure_window_visible(DISPLAY_NAME, force_redraw=True, x11=x11)
 
             needs_restore = False
             for wid in cached_wids:
@@ -470,6 +625,10 @@ def run_daemon() -> int:
             stop_event.wait(0.25)
     finally:
         x11.close()
+        try:
+            PID_FILE.unlink(missing_ok=True)
+        except OSError:
+            pass
     return 0
 
 

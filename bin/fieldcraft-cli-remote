@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-CLI_BIN="/home/kasa/apps/fieldcraft-kasa/squashfs-root/usr/bin/fieldcraft-cli"
+APP_DIR="/home/kasa/apps/fieldcraft-kasa"
+CLI_BIN="$APP_DIR/squashfs-root/usr/bin/fieldcraft-cli"
+MCP_PROXY="$APP_DIR/bin/fieldcraft-mcp-proxy.py"
 CONTAINER_NAME="fieldcraft-kasa"
 
 # If --connect is requested and the Kasa Docker container is currently running,
@@ -17,8 +19,15 @@ done
 if [ "$wants_connect" -eq 1 ]; then
     running="$(docker inspect -f '{{.State.Running}}' "$CONTAINER_NAME" 2>/dev/null || echo false)"
     if [ "$running" = "true" ]; then
-        exec docker exec -i "$CONTAINER_NAME" /usr/local/bin/fieldcraft-cli "$@"
+        if [ "${1:-}" = "mcp" ]; then
+            exec "$MCP_PROXY" docker exec -i "$CONTAINER_NAME" /opt/fieldcraft/usr/bin/fieldcraft-cli "$@"
+        fi
+        exec docker exec -i "$CONTAINER_NAME" /opt/fieldcraft/usr/bin/fieldcraft-cli "$@"
     fi
+fi
+
+if [ "${1:-}" = "mcp" ]; then
+    exec "$MCP_PROXY" "$CLI_BIN" "$@"
 fi
 
 exec "$CLI_BIN" "$@"

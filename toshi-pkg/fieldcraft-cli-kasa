@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+KASA_HOST="${FIELDCRAFT_KASA_SSH_HOST:-}"
+if [ -z "$KASA_HOST" ]; then
+    if [ -x /home/toshi/.local/bin/kasa-probe ] && /home/toshi/.local/bin/kasa-probe lan >/dev/null 2>&1; then
+        KASA_HOST="kasa-lan"
+    else
+        KASA_HOST="kasa-ts"
+    fi
+fi
+
+exec ssh -T \
+    -o BatchMode=yes \
+    -o ConnectTimeout=5 \
+    -o ServerAliveInterval=10 \
+    -o ServerAliveCountMax=3 \
+    -o LogLevel=ERROR \
+    "$KASA_HOST" \
+    /home/kasa/apps/fieldcraft-kasa/bin/fieldcraft-cli-remote "$@"

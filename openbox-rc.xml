@@ -19,12 +19,18 @@
     <number>1</number>
     <firstdesk>1</firstdesk>
   </desktops>
-  <keyboard/>
+  <keyboard>
+    <keybind key="C-S-a">
+      <action name="Execute">
+        <command>/usr/local/bin/fieldcraft-ai-panel --toggle</command>
+      </action>
+    </keybind>
+  </keyboard>
   <mouse/>
   <applications>
     <application class="io.github.tangencylabs.fieldcraft">
       <decor>no</decor>
-      <maximized>yes</maximized>
+      <maximized>no</maximized>
       <position force="yes">
         <x>0</x>
         <y>0</y>
@@ -32,11 +38,22 @@
     </application>
     <application class="fieldcraft">
       <decor>no</decor>
-      <maximized>yes</maximized>
+      <maximized>no</maximized>
       <position force="yes">
         <x>0</x>
         <y>0</y>
       </position>
+    </application>
+    <application class="fieldcraft-ai-panel">
+      <decor>no</decor>
+      <skip_taskbar>yes</skip_taskbar>
+      <focus>yes</focus>
+    </application>
+    <application class="fieldcraft-ai-toggle">
+      <decor>no</decor>
+      <layer>above</layer>
+      <skip_taskbar>yes</skip_taskbar>
+      <focus>no</focus>
     </application>
     <application type="dialog">
       <layer>above</layer>

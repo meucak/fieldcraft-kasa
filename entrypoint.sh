@@ -117,9 +117,13 @@ if [ -n "$PORTAL_BIN" ]; then
   PORTAL_PID=$!
 fi
 
-# Start X11 Window Guardian + Idle Auto-Shutdown Watchdog
+# Start X11 Window Guardian + AI Tiler + Idle Auto-Shutdown Watchdog
 /usr/local/bin/fieldcraft-window-guard >/tmp/fieldcraft-kasa/window-guard.log 2>&1 &
 GUARD_PID=$!
+
+# Start Docked AI Agent Sidebar (collapsed teal pill until clicked or Ctrl+Shift+A)
+/usr/local/bin/fieldcraft-ai-panel >/tmp/fieldcraft-kasa/ai-panel.log 2>&1 &
+AI_PANEL_PID=$!
 
 CLEANED_UP=0
 cleanup() {
@@ -128,6 +132,7 @@ cleanup() {
   fi
   CLEANED_UP=1
   /usr/local/bin/kasa-session-ctl stop --no-container-kill --reason container_stop >/dev/null 2>&1 || true
+  kill "$AI_PANEL_PID" 2>/dev/null || true
   kill "$GUARD_PID" 2>/dev/null || true
   [ -n "$PORTAL_PID" ] && kill "$PORTAL_PID" 2>/dev/null || true
   [ -n "$PORTAL_GTK_PID" ] && kill "$PORTAL_GTK_PID" 2>/dev/null || true

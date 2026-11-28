@@ -75,16 +75,25 @@ RUN groupadd -g 1000 kasa && \
     chown -R kasa:kasa /home/kasa /home/toshi /mnt/toshi /tmp/runtime-kasa && \
     chmod 700 /tmp/runtime-kasa
 
-# Openbox config: FieldCraft maximized & undecorated; file chooser/dialogs centered on top
+# Openbox config: FieldCraft tiled cleanly with docked AI sidebar; file chooser/dialogs centered on top
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    python3-gi \
+    gir1.2-gtk-3.0 \
+    && rm -rf /var/lib/apt/lists/*
+
 COPY openbox-rc.xml /home/kasa/.config/openbox/rc.xml
 COPY entrypoint.sh /usr/local/bin/entrypoint.sh
 COPY kasa-session-ctl.py /usr/local/bin/kasa-session-ctl
 COPY fieldcraft-window-guard.py /usr/local/bin/fieldcraft-window-guard
+COPY fieldcraft-ai-panel.py /usr/local/bin/fieldcraft-ai-panel
+COPY bin/fieldcraft-mcp-proxy.py /usr/local/bin/fieldcraft-mcp-proxy
 COPY container-fieldcraft-cli.sh /usr/local/bin/fieldcraft-cli
 
 RUN chmod +x /usr/local/bin/entrypoint.sh \
     /usr/local/bin/kasa-session-ctl \
     /usr/local/bin/fieldcraft-window-guard \
+    /usr/local/bin/fieldcraft-ai-panel \
+    /usr/local/bin/fieldcraft-mcp-proxy \
     /usr/local/bin/fieldcraft-cli && \
     ln -sf /usr/local/bin/fieldcraft-cli /home/kasa/.local/bin/fieldcraft-cli && \
     chown -R kasa:kasa /home/kasa/.config /home/kasa/.local

@@ -243,6 +243,73 @@ class TestInfraAndZeroBackgroundConfig(unittest.TestCase):
         self.assertIn("StartupWMClass=TigerVNC Viewer", desktop)
         self.assertIn("Exec=/home/toshi/.local/bin/fieldcraft-remote %F", desktop)
 
+        self.assertIn("/home/kasa/.local/bin/agy:/home/kasa/.local/bin/agy:ro", compose)
+        self.assertIn("/home/kasa/.gemini:/home/kasa/.gemini:rw", compose)
+        self.assertIn("fieldcraft-ai-panel", dockerfile)
+        self.assertIn("fieldcraft-mcp-proxy", dockerfile)
+        self.assertIn("fieldcraft-ai-panel", entrypoint)
+        self.assertIn("C-S-a", openbox_rc)
+
+
+class TestMcpProxyAndAiPanel(unittest.TestCase):
+    def test_mcp_proxy_sanitizes_probe_nested_arrays_for_gemini(self):
+        proxy = _load_script_module("_fc_mcp_proxy", ROOT / "bin" / "fieldcraft-mcp-proxy.py")
+
+        raw = json.dumps(
+            {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "result": {
+                    "tools": [
+                        {
+                            "name": "probe",
+                            "inputSchema": {
+                                "type": "object",
+                                "properties": {
+                                    "at": {"type": "array", "items": {"type": "array"}},
+                                    "points": {"type": "array", "items": {"type": "array"}},
+                                    "nodes": {"type": "array", "items": {"type": "integer"}},
+                                },
+                            },
+                        }
+                    ]
+                },
+            }
+        ).encode("utf-8") + b"\n"
+
+        rewritten = json.loads(proxy.rewrite_mcp_response_line(raw).decode("utf-8"))
+        props = rewritten["result"]["tools"][0]["inputSchema"]["properties"]
+        self.assertEqual(props["at"]["items"]["items"], {"type": "number"})
+        self.assertEqual(props["points"]["items"]["items"], {"type": "number"})
+        self.assertEqual(props["nodes"]["items"], {"type": "integer"})
+
+    def test_tile_layout_respects_fieldcraft_min_width_and_pill_placement(self):
+        guard = _load_script_module("_fc_guard_tile", ROOT / "fieldcraft-window-guard.py")
+
+        # 1366x710 with AI sidebar open: FieldCraft >= 960px, sidebar 380px, zero overlap
+        open_1366 = guard.compute_tile_layout(1366, 710, ai_open=True, requested_width=380)
+        self.assertEqual(open_1366["fieldcraft"], (0, 0, 986, 710))
+        self.assertEqual(open_1366["ai_panel"], (986, 0, 380, 710))
+
+        # Tight 1300x710 clamps sidebar to 340 so FieldCraft keeps >= 960px
+        open_1300 = guard.compute_tile_layout(1300, 710, ai_open=True, requested_width=380)
+        self.assertEqual(open_1300["fieldcraft"], (0, 0, 960, 710))
+        self.assertEqual(open_1300["ai_panel"], (960, 0, 340, 710))
+
+        # Collapsed: FieldCraft takes 100% width, pill parks cleanly at bottom-right
+        closed = guard.compute_tile_layout(1366, 710, ai_open=False)
+        self.assertEqual(closed["fieldcraft"], (0, 0, 1366, 710))
+        self.assertEqual(closed["ai_toggle"], (1244, 680, 112, 26))
+
+    def test_ai_panel_permission_selector_prefers_allow_always(self):
+        panel = _load_script_module("_fc_ai_panel", ROOT / "fieldcraft-ai-panel.py")
+        opts = [
+            {"optionId": "reject", "kind": "reject_once"},
+            {"optionId": "opt_once", "kind": "allow_once"},
+            {"optionId": "opt_always", "kind": "allow_always"},
+        ]
+        self.assertEqual(panel.select_permission_option_id(opts), "opt_always")
+
 
 if __name__ == "__main__":
     unittest.main()

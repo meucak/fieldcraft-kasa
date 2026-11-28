@@ -35,6 +35,8 @@ services:
         bind:
           propagation: rslave
       - ./state:/home/kasa/.local/share/fieldcraft:rw
+      - /home/kasa/.local/bin/agy:/home/kasa/.local/bin/agy:ro
+      - /home/kasa/.gemini:/home/kasa/.gemini:rw
     healthcheck:
       test: ["CMD-SHELL", "xdpyinfo -display :1 >/dev/null 2>&1"]
       interval: 5s

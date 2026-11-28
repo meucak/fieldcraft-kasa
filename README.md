@@ -26,9 +26,14 @@
    - Kasa host üzerindeki `/home/kasa/mnt/toshi` (`Belgeler/3d` ve `Desktop`) `rslave` bind mount ile konteynere aktarılır.
    - SolidCraft ile kaydettiğiniz `.sc`, `.solidcraft`, `.step`, `.stl`, `.3mf` parçalar FieldCraft'ta anında açılıp çözülebilir.
 
-4. **Dayanıklı Toshi İstemcisi (`toshi-pkg/`) & CLI / MCP / Skills**
+4. **Yerleşik AI Asistan Kenar Çubuğu & Canlı MCP (`fieldcraft-ai-panel` + `fieldcraft-mcp-proxy`)**
+   - FieldCraft penceresinin sağ alt köşesindeki **`✦ AI Asistan`** hapına tıklayarak veya **`Ctrl+Shift+A`** kısayoluyla SolidCraft'taki gibi yerleşik **FieldCraft AI** paneli açılır (FieldCraft otomatik olarak solda en az 960 px yer tutacak şekilde yan yana dizilir; gizlenince tekrar %100 tam genişliğe döner).
+   - Panel, Kasa'daki `agy acp` sunucusunu tembel (lazy) başlatır; canlı `fieldcraft` MCP bağlantısıyla (`127.0.0.1:7070`) mesh, malzeme, yük, sınır koşulu, çözüm, von Mises konturları ve kayıt işlemlerini doğrudan ekranda yapar, model seçimi ve canlı araç çağrısı kartları sunar.
+   - `bin/fieldcraft-mcp-proxy.py` vekili, FieldCraft v0.8.1'in `probe.at`/`probe.points` şemalarındaki eksik iç `items` alanını otomatik tamamlayarak tüm 18 MCP aracını Gemini / Antigravity API ile %100 uyumlu hale getirir.
+   - Hem Kasa (`agy mcp add fieldcraft`) hem Toshi (`fieldcraft-cli-kasa` SSH köprüsü) üzerinde harici AGY sohbetlerinden de doğrudan canlı veya headless kullanılabilir; resmi `fieldcraft-meshing` ve `fieldcraft-modelling` skilleriyle birlikte gelir.
+
+5. **Dayanıklı Toshi İstemcisi (`toshi-pkg/`)**
    - `fieldcraft-remote` (ve `fieldcraft` kısayolu): Tek örnek (`fcntl.flock`), `kasa-probe` ile otomatik LAN (`kasa-lan`) / Tailscale (`kasa-ts`) seçimi, pasif `/proc/net/tcp` tünel denetimi, ağ kesintilerinde otomatik yeniden bağlanma, pencere başlığı filtresiyle `SolidCraft Remote` ile tam izole çalışma.
-   - `bin/fieldcraft-cli-remote` ve resmi FieldCraft agent skilleri (`fieldcraft-meshing`, `fieldcraft-modelling`).
 
 ## Kurulum ve Çalıştırma
 
